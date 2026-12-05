@@ -56,12 +56,14 @@
   // ---------------------------
   // DOM
   // ---------------------------
+  const APP_VERSION = '10';
   const itemInput = document.getElementById('itemInput');
   const addBtn = document.getElementById('addBtn');
   const voiceBtn = document.getElementById('voiceBtn');
   const voiceBtnText = document.getElementById('voiceBtnText');
   const voiceStatus = document.getElementById('voiceStatus');
   const clearDoneBtn = document.getElementById('clearDoneBtn');
+  const appVersion = document.getElementById('appVersion');
 
   const toBuyList = document.getElementById('toBuyList');
   const inCartList = document.getElementById('inCartList');
@@ -444,6 +446,7 @@
   // ---------------------------
   // Init
   // ---------------------------
+  if (appVersion) appVersion.textContent = APP_VERSION;
   initVoice();
   render();
 

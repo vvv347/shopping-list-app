@@ -404,6 +404,13 @@ input[type="text"]:focus {
   text-align: center;
 }
 
+.app-version {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #829082;
+  letter-spacing: 0.02em;
+}
+
 @media (max-width: 640px) {
   .app { padding: 14px 12px 28px; }
   .header {
@@ -506,6 +513,7 @@ input[type="text"]:focus {
 
     <footer class="footer">
       <p>Данные сохраняются на этом устройстве. Готово к расширению: синхронизация и общий список для семьи.</p>
+      <p class="app-version" aria-label="Версия приложения">Версия: <span id="appVersion"></span></p>
     </footer>
   </div>
 
@@ -568,12 +576,14 @@ input[type="text"]:focus {
   // ---------------------------
   // DOM
   // ---------------------------
+  const APP_VERSION = '10';
   const itemInput = document.getElementById('itemInput');
   const addBtn = document.getElementById('addBtn');
   const voiceBtn = document.getElementById('voiceBtn');
   const voiceBtnText = document.getElementById('voiceBtnText');
   const voiceStatus = document.getElementById('voiceStatus');
   const clearDoneBtn = document.getElementById('clearDoneBtn');
+  const appVersion = document.getElementById('appVersion');
 
   const toBuyList = document.getElementById('toBuyList');
   const inCartList = document.getElementById('inCartList');
@@ -956,6 +966,7 @@ input[type="text"]:focus {
   // ---------------------------
   // Init
   // ---------------------------
+  if (appVersion) appVersion.textContent = APP_VERSION;
   initVoice();
   render();
 
