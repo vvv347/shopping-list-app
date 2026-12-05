@@ -2,7 +2,8 @@ const CACHE_NAME = 'shopping-list-v1';
 const APP_SHELL = [
   './',
   './index.html',
-  './manifest.webmanifest'
+  './manifest.webmanifest',
+  './icon.svg'
 ];
 
 self.addEventListener('install', (event) => {
