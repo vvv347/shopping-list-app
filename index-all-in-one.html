@@ -651,7 +651,7 @@ input[type="text"]:focus {
   const SUPABASE_URL = 'https://vkzjihqgttqxjkxrgeca.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_zgP9x0kbL09aYee370WU2w_AES3-yJ5';
   const SHOPPING_TABLE = 'shopping_items';
-  const APP_VERSION = '11';
+  const APP_VERSION = '12';
 
   /** @typedef {'to_buy'|'in_cart'|'done'} ItemStatus */
   /** @typedef {{id:string, name:string, status:ItemStatus, listId:string, createdAt:string, updatedAt:string}} ShoppingItem */
@@ -728,7 +728,11 @@ input[type="text"]:focus {
       }
       localStorage.setItem(FAMILY_CODE_KEY, code);
       url.searchParams.delete('family');
-      window.history.replaceState(null, '', url.toString());
+      try {
+        window.history.replaceState(null, '', url.toString());
+      } catch {
+        // file:// и некоторые встроенные браузеры запрещают менять историю — код всё равно применён.
+      }
       return code;
     } catch {
       return '';
@@ -800,7 +804,9 @@ input[type="text"]:focus {
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     state.items = remoteItems;
     render();
-    setFamilyStatus('Семейный список загружен: товаров ' + remoteItems.length + '.', '');
+    if (Date.now() > familyStatusHoldUntil) {
+      setFamilyStatus('Семейный список загружен: товаров ' + remoteItems.length + '.', '');
+    }
   }
 
   async function remoteInsert(items) {
@@ -998,7 +1004,10 @@ input[type="text"]:focus {
     voiceStatus.className = 'status' + (type ? ' ' + type : '');
   }
 
-  function setFamilyStatus(message, type) {
+  let familyStatusHoldUntil = 0;
+
+  function setFamilyStatus(message, type, holdMs) {
+    if (holdMs) familyStatusHoldUntil = Date.now() + holdMs;
     if (!familyStatus) return;
     familyStatus.textContent = message;
     familyStatus.className = 'family-status' + (type ? ' ' + type : '');
@@ -1061,30 +1070,53 @@ input[type="text"]:focus {
     subscribeRealtime();
   }
 
+  function legacyCopy(text) {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.contentEditable = 'true';
+    area.readOnly = false;
+    area.style.position = 'fixed';
+    area.style.top = '0';
+    area.style.left = '0';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    area.setSelectionRange(0, area.value.length);
+
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    document.body.removeChild(area);
+    return copied;
+  }
+
   async function copyFamilyLink() {
     if (!familyCode) return;
     const url = new URL(window.location.href);
     url.searchParams.set('family', familyCode);
     const link = url.toString();
 
+    let copied = false;
     try {
-      if (navigator.clipboard && window.isSecureContext) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(link);
-      } else {
-        const area = document.createElement('textarea');
-        area.value = link;
-        area.setAttribute('readonly', '');
-        area.style.position = 'fixed';
-        area.style.opacity = '0';
-        document.body.appendChild(area);
-        area.select();
-        const copied = document.execCommand('copy');
-        document.body.removeChild(area);
-        if (!copied) throw new Error('copy command failed');
+        copied = true;
       }
-      setFamilyStatus('Ссылка для семьи скопирована.', '');
     } catch {
-      setFamilyStatus('Не удалось скопировать. Ссылка: ' + link, 'error');
+      copied = false;
+    }
+
+    if (!copied) copied = legacyCopy(link);
+
+    if (copied) {
+      setFamilyStatus('Ссылка для семьи скопирована: ' + link, '', 5000);
+    } else {
+      setFamilyStatus('Не удалось скопировать автоматически. Ссылка: ' + link, 'error', 8000);
     }
   }
 
