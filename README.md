@@ -22,6 +22,44 @@ python3 -m http.server 8000
 
 Потом откройте `http://localhost:8000` на телефоне/компьютере.
 
+## Семейный режим (Supabase)
+
+В шапке есть компактный блок «Семейный код»:
+
+- введите код и нажмите «Войти» — список переключится на общий для семьи;
+- «Скопировать ссылку для семьи» даёт ссылку вида `?family=КОД` — при открытии такой ссылки код подхватывается автоматически и сохраняется в `localStorage`;
+- «Выйти из семьи» возвращает локальный режим (`localStorage`).
+
+Пока код не введён, приложение работает полностью локально. Операции добавляются/изменяются в таблице `shopping_items` с фильтрацией по `family_code`; включён Realtime (`postgres_changes`) для обновлений от других членов семьи без перезагрузки.
+
+Используются: `@supabase/supabase-js@2` через CDN, проект `https://vkzjihqgttqxjkxrgeca.supabase.co`.
+
+### Требования к таблице Supabase
+
+Ожидаемые колонки: `id`, `name`, `status`, `family_code`, `created_at`, `updated_at`. Необязательные: `list_id`, `source`. Приложение пробует полный набор колонок и при ошибке схемы откатывается к минимальному набору.
+
+Публикация/RLS для publishable-ключа (`anon`) должны быть настроены на стороне Supabase. Минимальный пример (настройте под свою модель безопасности):
+
+```sql
+grant usage on schema public to anon;
+grant select, insert, update, delete on public.shopping_items to anon;
+
+alter table public.shopping_items enable row level security;
+
+create policy "family access" on public.shopping_items
+  for all to anon
+  using (true)
+  with check (true);
+
+do $$
+begin
+  alter publication supabase_realtime add table public.shopping_items;
+exception when duplicate_object then null;
+end $$;
+```
+
+> Важно: политика `using (true)` открывает все строки всем, у кого есть publishable-ключ. Фильтрация по `family_code` в этом варианте делается на клиенте. Для production лучше передавать код в JWT/cookie и проверять `family_code` непосредственно в RLS-политике.
+
 ## Структура данных (заложено на будущее)
 
 Каждый товар хранится в формате:

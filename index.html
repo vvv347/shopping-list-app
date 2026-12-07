@@ -18,12 +18,30 @@
 <body>
   <div class="app">
     <header class="header">
-      <div>
-        <p class="eyebrow">Мой список</p>
-        <h1>Покупки</h1>
-        <p class="subtitle">Диктуйте дома, отмечайте в магазине</p>
+      <div class="header-top">
+        <div>
+          <p class="eyebrow">Мой список</p>
+          <h1>Покупки</h1>
+          <p class="subtitle">Диктуйте дома, отмечайте в магазине</p>
+        </div>
+        <div class="header-badge" id="itemsCount" aria-live="polite">0 товаров</div>
       </div>
-      <div class="header-badge" id="itemsCount" aria-live="polite">0 товаров</div>
+
+      <section class="family-box" aria-label="Семейный код">
+        <div class="family-row">
+          <label class="family-label" for="familyCodeInput">Семейный код</label>
+          <span class="family-mode" id="familyMode">Локальный режим</span>
+        </div>
+        <div class="family-row">
+          <input id="familyCodeInput" type="text" placeholder="Например: SEMYA-1" maxlength="64" autocomplete="off" spellcheck="false">
+          <button id="familyJoinBtn" class="btn btn-mini" type="button">Войти</button>
+        </div>
+        <div class="family-actions">
+          <button id="familyCopyBtn" class="btn btn-link" type="button" disabled>Скопировать ссылку для семьи</button>
+          <button id="familyExitBtn" class="btn btn-link" type="button" hidden>Выйти из семьи</button>
+        </div>
+        <p id="familyStatus" class="family-status" role="status" aria-live="polite"></p>
+      </section>
     </header>
 
     <section class="panel input-panel">
@@ -94,6 +112,7 @@
     </footer>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="app.js"></script>
 </body>
 </html>

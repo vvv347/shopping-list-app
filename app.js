@@ -2,14 +2,22 @@
   'use strict';
 
   // ---------------------------
-  // Storage (local now, sync later)
+  // Config
   // ---------------------------
   const STORAGE_KEY = 'shopping-list-app.v1';
+  const FAMILY_CODE_KEY = 'shopping-list-app.familyCode';
   const DEFAULT_LIST_ID = 'default';
+  const SUPABASE_URL = 'https://vkzjihqgttqxjkxrgeca.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_zgP9x0kbL09aYee370WU2w_AES3-yJ5';
+  const SHOPPING_TABLE = 'shopping_items';
+  const APP_VERSION = '11';
 
   /** @typedef {'to_buy'|'in_cart'|'done'} ItemStatus */
   /** @typedef {{id:string, name:string, status:ItemStatus, listId:string, createdAt:string, updatedAt:string}} ShoppingItem */
 
+  // ---------------------------
+  // Storage (local mode)
+  // ---------------------------
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -34,7 +42,7 @@
   }
 
   function saveState() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(localState));
   }
 
   function uid() {
@@ -49,14 +57,245 @@
   }
 
   // ---------------------------
+  // Family code
+  // ---------------------------
+  function normalizeFamilyCode(value) {
+    const code = String(value == null ? '' : value).replace(/\s+/g, '').trim();
+    return /^[A-Za-z0-9_-]{1,64}$/.test(code) ? code : '';
+  }
+
+  function loadStoredFamilyCode() {
+    try {
+      const raw = localStorage.getItem(FAMILY_CODE_KEY);
+      const code = normalizeFamilyCode(raw);
+      if (raw && !code) localStorage.removeItem(FAMILY_CODE_KEY);
+      return code;
+    } catch {
+      return '';
+    }
+  }
+
+  function readFamilyCodeFromUrl() {
+    try {
+      const url = new URL(window.location.href);
+      const raw = url.searchParams.get('family');
+      if (!raw) return '';
+      const code = normalizeFamilyCode(raw);
+      if (!code) {
+        setFamilyStatus('Некорректный семейный код в ссылке.', 'error');
+        return '';
+      }
+      localStorage.setItem(FAMILY_CODE_KEY, code);
+      url.searchParams.delete('family');
+      window.history.replaceState(null, '', url.toString());
+      return code;
+    } catch {
+      return '';
+    }
+  }
+
+  // ---------------------------
+  // Supabase
+  // ---------------------------
+  let supabaseClient = null;
+  try {
+    if (window.supabase && typeof window.supabase.createClient === 'function') {
+      supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false }
+      });
+    }
+  } catch (err) {
+    console.warn('Supabase init failed:', err);
+  }
+
+  let familyCode = '';
+  let familyChannel = null;
+  let remoteLoadToken = 0;
+
+  function isRemoteMode() {
+    return Boolean(familyCode && supabaseClient);
+  }
+
+  function isColumnError(error) {
+    if (!error) return false;
+    return error.code === 'PGRST204' || /column|schema cache/i.test(String(error.message || ''));
+  }
+
+  function rowToItem(row) {
+    const createdAt = row.created_at || row.createdAt || nowIso();
+    return {
+      id: String(row.id),
+      name: String(row.name || ''),
+      status: ['to_buy', 'in_cart', 'done'].includes(row.status) ? row.status : 'to_buy',
+      listId: row.list_id || row.listId || DEFAULT_LIST_ID,
+      createdAt,
+      updatedAt: row.updated_at || row.updatedAt || createdAt,
+      source: row.source || 'manual'
+    };
+  }
+
+  function reportRemoteError(error, context) {
+    const message = error && error.message ? error.message : String(error || 'Unknown error');
+    setFamilyStatus('Ошибка Supabase (' + context + '): ' + message, 'error');
+  }
+
+  async function loadRemoteItems() {
+    if (!isRemoteMode()) return;
+    const token = ++remoteLoadToken;
+    const result = await supabaseClient
+      .from(SHOPPING_TABLE)
+      .select('*')
+      .eq('family_code', familyCode);
+
+    if (token !== remoteLoadToken) return;
+    if (result.error) {
+      reportRemoteError(result.error, 'загрузка');
+      return;
+    }
+
+    remoteItems = (result.data || [])
+      .map(rowToItem)
+      .filter((item) => item.name)
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    state.items = remoteItems;
+    render();
+    setFamilyStatus('Семейный список загружен: товаров ' + remoteItems.length + '.', '');
+  }
+
+  async function remoteInsert(items) {
+    if (!isRemoteMode() || !items.length) return true;
+    const timestamp = nowIso();
+
+    let result = await supabaseClient.from(SHOPPING_TABLE).insert(items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      status: item.status,
+      family_code: familyCode,
+      list_id: item.listId || DEFAULT_LIST_ID,
+      created_at: item.createdAt || timestamp,
+      updated_at: item.updatedAt || timestamp,
+      source: item.source || 'manual'
+    })));
+
+    if (isColumnError(result.error)) {
+      result = await supabaseClient.from(SHOPPING_TABLE).insert(items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        status: item.status,
+        family_code: familyCode
+      })));
+    }
+
+    if (isColumnError(result.error)) {
+      result = await supabaseClient.from(SHOPPING_TABLE).insert(items.map((item) => ({
+        name: item.name,
+        status: item.status,
+        family_code: familyCode
+      })));
+    }
+
+    if (result.error) {
+      reportRemoteError(result.error, 'добавление');
+      return false;
+    }
+    return true;
+  }
+
+  async function remoteSetStatus(id, status) {
+    if (!isRemoteMode()) return true;
+
+    let result = await supabaseClient
+      .from(SHOPPING_TABLE)
+      .update({ status, updated_at: nowIso() })
+      .eq('id', id)
+      .eq('family_code', familyCode);
+
+    if (isColumnError(result.error)) {
+      result = await supabaseClient
+        .from(SHOPPING_TABLE)
+        .update({ status })
+        .eq('id', id)
+        .eq('family_code', familyCode);
+    }
+
+    if (result.error) {
+      reportRemoteError(result.error, 'изменение статуса');
+      return false;
+    }
+    return true;
+  }
+
+  async function remoteDelete(ids) {
+    if (!isRemoteMode() || !ids.length) return true;
+    const result = await supabaseClient
+      .from(SHOPPING_TABLE)
+      .delete()
+      .in('id', ids)
+      .eq('family_code', familyCode);
+
+    if (result.error) {
+      reportRemoteError(result.error, 'удаление');
+      return false;
+    }
+    return true;
+  }
+
+  async function remoteClearDone() {
+    if (!isRemoteMode()) return true;
+    const result = await supabaseClient
+      .from(SHOPPING_TABLE)
+      .delete()
+      .eq('family_code', familyCode)
+      .eq('status', 'done');
+
+    if (result.error) {
+      reportRemoteError(result.error, 'очистка купленных');
+      return false;
+    }
+    return true;
+  }
+
+  function unsubscribeRealtime() {
+    if (familyChannel && supabaseClient) {
+      try { supabaseClient.removeChannel(familyChannel); } catch { /* ignore */ }
+    }
+    familyChannel = null;
+  }
+
+  function subscribeRealtime() {
+    unsubscribeRealtime();
+    if (!isRemoteMode()) return;
+
+    try {
+      familyChannel = supabaseClient
+        .channel('shopping_items:' + familyCode)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: SHOPPING_TABLE, filter: 'family_code=eq.' + familyCode },
+          () => { loadRemoteItems(); }
+        )
+        .subscribe((status) => {
+          if (status === 'SUBSCRIBED') {
+            setFamilyStatus('Realtime включён: изменения семьи появятся без перезагрузки.', '');
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            setFamilyStatus('Realtime недоступен. Проверьте публикацию таблицы shopping_items.', 'error');
+          }
+        });
+    } catch (err) {
+      setFamilyStatus('Не удалось включить Realtime: ' + err.message, 'error');
+    }
+  }
+
+  // ---------------------------
   // State
   // ---------------------------
-  let state = loadState();
+  const localState = loadState();
+  let remoteItems = [];
+  let state = localState;
 
   // ---------------------------
   // DOM
   // ---------------------------
-  const APP_VERSION = '10';
   const itemInput = document.getElementById('itemInput');
   const addBtn = document.getElementById('addBtn');
   const voiceBtn = document.getElementById('voiceBtn');
@@ -64,6 +303,13 @@
   const voiceStatus = document.getElementById('voiceStatus');
   const clearDoneBtn = document.getElementById('clearDoneBtn');
   const appVersion = document.getElementById('appVersion');
+
+  const familyCodeInput = document.getElementById('familyCodeInput');
+  const familyJoinBtn = document.getElementById('familyJoinBtn');
+  const familyCopyBtn = document.getElementById('familyCopyBtn');
+  const familyExitBtn = document.getElementById('familyExitBtn');
+  const familyMode = document.getElementById('familyMode');
+  const familyStatus = document.getElementById('familyStatus');
 
   const toBuyList = document.getElementById('toBuyList');
   const inCartList = document.getElementById('inCartList');
@@ -111,6 +357,12 @@
     voiceStatus.className = 'status' + (type ? ' ' + type : '');
   }
 
+  function setFamilyStatus(message, type) {
+    if (!familyStatus) return;
+    familyStatus.textContent = message;
+    familyStatus.className = 'family-status' + (type ? ' ' + type : '');
+  }
+
   function pluralizeItems(n) {
     const mod10 = n % 10;
     const mod100 = n % 100;
@@ -123,10 +375,82 @@
     return state.items.filter((i) => i.status !== 'done');
   }
 
+  function updateFamilyUI() {
+    if (familyCodeInput) familyCodeInput.value = familyCode;
+    const online = isRemoteMode();
+    if (familyMode) {
+      familyMode.textContent = online ? 'Семейная синхронизация' : 'Локальный режим';
+      familyMode.classList.toggle('online', online);
+    }
+    if (familyCopyBtn) familyCopyBtn.disabled = !online;
+    if (familyExitBtn) familyExitBtn.hidden = !online;
+  }
+
+  function switchToLocal(message) {
+    unsubscribeRealtime();
+    familyCode = '';
+    try { localStorage.removeItem(FAMILY_CODE_KEY); } catch { /* ignore */ }
+    remoteItems = [];
+    state = localState;
+    updateFamilyUI();
+    render();
+    setFamilyStatus(message || 'Локальный режим: данные только на этом устройстве.', '');
+  }
+
+  async function activateFamily(rawCode) {
+    const code = normalizeFamilyCode(rawCode);
+    if (!code) {
+      setFamilyStatus('Код может содержать только латинские буквы, цифры, «-» и «_» (до 64 символов).', 'error');
+      return;
+    }
+    if (!supabaseClient) {
+      setFamilyStatus('Supabase SDK не загружен. Включён локальный режим.', 'error');
+      return;
+    }
+
+    familyCode = code;
+    try { localStorage.setItem(FAMILY_CODE_KEY, code); } catch { /* ignore */ }
+    remoteItems = [];
+    state = { version: 1, lists: localState.lists, items: remoteItems };
+    updateFamilyUI();
+    render();
+    setFamilyStatus('Подключение к семейному списку...', 'active');
+
+    await loadRemoteItems();
+    subscribeRealtime();
+  }
+
+  async function copyFamilyLink() {
+    if (!familyCode) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('family', familyCode);
+    const link = url.toString();
+
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(link);
+      } else {
+        const area = document.createElement('textarea');
+        area.value = link;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand('copy');
+        document.body.removeChild(area);
+        if (!copied) throw new Error('copy command failed');
+      }
+      setFamilyStatus('Ссылка для семьи скопирована.', '');
+    } catch {
+      setFamilyStatus('Не удалось скопировать. Ссылка: ' + link, 'error');
+    }
+  }
+
   // ---------------------------
   // Actions
   // ---------------------------
-  function addItemsFromText(text, source) {
+  async function addItemsFromText(text, source) {
     const names = parseItemsFromText(text);
     if (!names.length) return 0;
 
@@ -137,12 +461,12 @@
     );
 
     const timestamp = nowIso();
-    let added = 0;
+    const created = [];
 
     for (const name of names) {
       const key = name.toLocaleLowerCase('ru');
       if (existing.has(key)) continue;
-      state.items.unshift({
+      const item = {
         id: uid(),
         name,
         status: 'to_buy',
@@ -150,25 +474,57 @@
         createdAt: timestamp,
         updatedAt: timestamp,
         source: source || 'manual'
-      });
+      };
+      if (isRemoteMode()) remoteItems.unshift(item);
+      else state.items.unshift(item);
       existing.add(key);
-      added += 1;
+      created.push(item);
     }
 
-    if (added > 0) {
+    if (created.length) {
+      if (isRemoteMode()) {
+        state.items = remoteItems;
+        render();
+        if (await remoteInsert(created)) {
+          await loadRemoteItems();
+        } else {
+          const ids = new Set(created.map((item) => item.id));
+          remoteItems = remoteItems.filter((item) => !ids.has(item.id));
+          state.items = remoteItems;
+          render();
+        }
+      } else {
+        saveState();
+        render();
+      }
+    }
+    return created.length;
+  }
+
+  async function setStatus(id, status) {
+    const item = state.items.find((i) => i.id === id);
+    if (!item || item.status === status) return;
+
+    const previousStatus = item.status;
+    const previousUpdatedAt = item.updatedAt;
+    item.status = status;
+    item.updatedAt = nowIso();
+
+    if (isRemoteMode()) {
+      state.items = remoteItems;
+      render();
+      if (await remoteSetStatus(id, status)) {
+        await loadRemoteItems();
+      } else {
+        item.status = previousStatus;
+        item.updatedAt = previousUpdatedAt;
+        state.items = remoteItems;
+        render();
+      }
+    } else {
       saveState();
       render();
     }
-    return added;
-  }
-
-  function setStatus(id, status) {
-    const item = state.items.find((i) => i.id === id);
-    if (!item) return;
-    item.status = status;
-    item.updatedAt = nowIso();
-    saveState();
-    render();
   }
 
   function toggleCart(id) {
@@ -184,8 +540,24 @@
     setStatus(id, item.status === 'done' ? 'to_buy' : 'done');
   }
 
-  function deleteItem(id) {
+  async function deleteItem(id) {
     const before = state.items.length;
+    if (isRemoteMode()) {
+      const index = remoteItems.findIndex((i) => i.id === id);
+      if (index < 0) return;
+      const [removed] = remoteItems.splice(index, 1);
+      state.items = remoteItems;
+      render();
+      if (await remoteDelete([id])) {
+        await loadRemoteItems();
+      } else {
+        remoteItems.splice(index, 0, removed);
+        state.items = remoteItems;
+        render();
+      }
+      return;
+    }
+
     state.items = state.items.filter((i) => i.id !== id);
     if (state.items.length !== before) {
       saveState();
@@ -193,7 +565,28 @@
     }
   }
 
-  function clearDone() {
+  async function clearDone() {
+    if (isRemoteMode()) {
+      if (!doneIds.length) {
+        setVoiceStatus('Нет купленных товаров для удаления.', '');
+        return;
+      }
+      const removed = remoteItems.filter((i) => i.status === 'done');
+      remoteItems = remoteItems.filter((i) => i.status !== 'done');
+      state.items = remoteItems;
+      render();
+      if (await remoteClearDone()) {
+        await loadRemoteItems();
+        setVoiceStatus('Купленные товары убраны из семейного списка.', '');
+      } else {
+        remoteItems = removed.concat(remoteItems);
+        state.items = remoteItems;
+        render();
+        setVoiceStatus('Не удалось убрать купленные товары. Смотрите статус семейной синхронизации.', 'error');
+      }
+      return;
+    }
+
     const before = state.items.length;
     state.items = state.items.filter((i) => i.status !== 'done');
     if (state.items.length !== before) {
@@ -299,13 +692,13 @@
   // ---------------------------
   // Manual input
   // ---------------------------
-  function handleAddFromInput() {
+  async function handleAddFromInput() {
     const value = normalizeName(itemInput.value);
     if (!value) {
       itemInput.focus();
       return;
     }
-    const added = addItemsFromText(value, 'manual');
+    const added = await addItemsFromText(value, 'manual');
     if (added > 0) {
       itemInput.value = '';
       setVoiceStatus(added === 1 ? 'Товар добавлен в список.' : 'Добавлено товаров: ' + added + '.', '');
@@ -342,6 +735,18 @@
   });
 
   clearDoneBtn.addEventListener('click', clearDone);
+
+  if (familyJoinBtn) familyJoinBtn.addEventListener('click', () => activateFamily(familyCodeInput.value));
+  if (familyCodeInput) {
+    familyCodeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        activateFamily(familyCodeInput.value);
+      }
+    });
+  }
+  if (familyCopyBtn) familyCopyBtn.addEventListener('click', copyFamilyLink);
+  if (familyExitBtn) familyExitBtn.addEventListener('click', () => switchToLocal());
 
   // ---------------------------
   // Voice input
@@ -411,17 +816,18 @@
       }
 
       if (finalTranscript) {
-        const added = addItemsFromText(finalTranscript, 'voice');
-        if (added > 0) {
-          setVoiceStatus('Распознано: "' + normalizeName(finalTranscript) + '". Добавлено товаров: ' + added + '.', '');
-        } else {
-          const cleaned = normalizeName(finalTranscript);
-          if (cleaned) {
-            setVoiceStatus('Распознано: "' + cleaned + '", но эти товары уже есть в списке.', '');
+        addItemsFromText(finalTranscript, 'voice').then((added) => {
+          if (added > 0) {
+            setVoiceStatus('Распознано: "' + normalizeName(finalTranscript) + '". Добавлено товаров: ' + added + '.', '');
           } else {
-            setVoiceStatus('Не удалось выделить названия товаров. Попробуйте ещё раз.', 'error');
+            const cleaned = normalizeName(finalTranscript);
+            if (cleaned) {
+              setVoiceStatus('Распознано: "' + cleaned + '", но эти товары уже есть в списке.', '');
+            } else {
+              setVoiceStatus('Не удалось выделить названия товаров. Попробуйте ещё раз.', 'error');
+            }
           }
-        }
+        });
       }
     };
 
@@ -446,9 +852,21 @@
   // ---------------------------
   // Init
   // ---------------------------
-  if (appVersion) appVersion.textContent = APP_VERSION;
-  initVoice();
-  render();
+  function init() {
+    if (appVersion) appVersion.textContent = APP_VERSION;
+    initVoice();
+
+    const codeFromUrl = readFamilyCodeFromUrl();
+    const code = codeFromUrl || loadStoredFamilyCode();
+    if (code) {
+      activateFamily(code);
+    } else {
+      updateFamilyUI();
+      render();
+    }
+  }
+
+  init();
 
   // ---------------------------
   // PWA: Service Worker
