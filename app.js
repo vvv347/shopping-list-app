@@ -599,11 +599,11 @@
 
   async function clearDone() {
     if (isRemoteMode()) {
-      if (!doneIds.length) {
+      const removed = remoteItems.filter((i) => i.status === 'done');
+      if (!removed.length) {
         setVoiceStatus('Нет купленных товаров для удаления.', '');
         return;
       }
-      const removed = remoteItems.filter((i) => i.status === 'done');
       remoteItems = remoteItems.filter((i) => i.status !== 'done');
       state.items = remoteItems;
       render();
