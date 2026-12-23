@@ -77,13 +77,24 @@
       </div>
     </section>
 
+    <section class="panel controls-panel" aria-label="Категории и сортировка">
+      <div id="categoryTabs" class="category-tabs" role="tablist" aria-label="Категории продуктов"></div>
+      <div class="sort-row">
+        <span class="sort-label">Сортировка:</span>
+        <div class="sort-toggle" id="sortToggle" role="group" aria-label="Сортировка списка">
+          <button class="sort-btn active" type="button" data-sort="manual" aria-pressed="true">Моя</button>
+          <button class="sort-btn" type="button" data-sort="alpha" aria-pressed="false">А–Я</button>
+        </div>
+      </div>
+    </section>
+
     <main class="lists">
       <section class="panel list-panel">
         <div class="list-header">
           <h2>Нужно купить</h2>
           <span class="pill" id="pillToBuy">0</span>
         </div>
-        <ul id="toBuyList" class="item-list" aria-label="Нужно купить"></ul>
+        <ul id="toBuyList" class="item-list" data-status="to_buy" aria-label="Нужно купить"></ul>
         <p id="emptyToBuy" class="empty">Список пуст. Добавьте товары вручную или голосом.</p>
       </section>
 
@@ -92,7 +103,7 @@
           <h2>В корзине</h2>
           <span class="pill pill-cart" id="pillInCart">0</span>
         </div>
-        <ul id="inCartList" class="item-list" aria-label="В корзине"></ul>
+        <ul id="inCartList" class="item-list" data-status="in_cart" aria-label="В корзине"></ul>
         <p id="emptyInCart" class="empty">Пока ничего не положено в корзину.</p>
       </section>
 
@@ -101,7 +112,7 @@
           <h2>Куплено</h2>
           <span class="pill pill-done" id="pillDone">0</span>
         </div>
-        <ul id="doneList" class="item-list" aria-label="Куплено"></ul>
+        <ul id="doneList" class="item-list" data-status="done" aria-label="Куплено"></ul>
         <p id="emptyDone" class="empty">Купленных товаров пока нет.</p>
       </section>
     </main>

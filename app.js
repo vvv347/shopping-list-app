@@ -10,10 +10,21 @@
   const SUPABASE_URL = 'https://vkzjihqgttqxjkxrgeca.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_zgP9x0kbL09aYee370WU2w_AES3-yJ5';
   const SHOPPING_TABLE = 'shopping_items';
-  const APP_VERSION = '12';
+  const SORT_MODE_KEY = 'shopping-list-app.sortMode';
+  const APP_VERSION = '13';
+
+  const CATEGORIES = [
+    { id: 'dairy', name: 'Молочное' },
+    { id: 'produce', name: 'Овощи и фрукты' },
+    { id: 'meat', name: 'Мясо и рыба' },
+    { id: 'grocery', name: 'Бакалея' },
+    { id: 'drinks', name: 'Напитки' },
+    { id: 'household', name: 'Бытовая химия' },
+    { id: 'other', name: 'Без категории' }
+  ];
 
   /** @typedef {'to_buy'|'in_cart'|'done'} ItemStatus */
-  /** @typedef {{id:string, name:string, status:ItemStatus, listId:string, createdAt:string, updatedAt:string}} ShoppingItem */
+  /** @typedef {{id:string, name:string, status:ItemStatus, listId:string, categoryId:string, order:number, createdAt:string, updatedAt:string, source:string}} ShoppingItem */
 
   // ---------------------------
   // Storage (local mode)
@@ -27,7 +38,7 @@
       return {
         version: 1,
         lists: Array.isArray(parsed.lists) && parsed.lists.length ? parsed.lists : [{ id: DEFAULT_LIST_ID, name: 'Покупки' }],
-        items: parsed.items.filter(isValidItem)
+        items: normalizeItems(parsed.items.filter(isValidItem))
       };
     } catch {
       return { version: 1, lists: [{ id: DEFAULT_LIST_ID, name: 'Покупки' }], items: [] };
@@ -39,6 +50,30 @@
       && typeof item.id === 'string'
       && typeof item.name === 'string'
       && ['to_buy', 'in_cart', 'done'].includes(item.status);
+  }
+
+  function normalizeCategory(value) {
+    return CATEGORIES.some((c) => c.id === value) ? value : 'other';
+  }
+
+  function normalizeItems(items) {
+    return items.map((item, index) => ({
+      ...item,
+      categoryId: normalizeCategory(item.categoryId || item.category),
+      order: Number.isFinite(item.order) ? item.order : index
+    }));
+  }
+
+  function loadSortMode() {
+    try {
+      return localStorage.getItem(SORT_MODE_KEY) === 'alpha' ? 'alpha' : 'manual';
+    } catch {
+      return 'manual';
+    }
+  }
+
+  function saveSortMode() {
+    try { localStorage.setItem(SORT_MODE_KEY, sortMode); } catch { /* ignore */ }
   }
 
   function saveState() {
@@ -132,6 +167,8 @@
       name: String(row.name || ''),
       status: ['to_buy', 'in_cart', 'done'].includes(row.status) ? row.status : 'to_buy',
       listId: row.list_id || row.listId || DEFAULT_LIST_ID,
+      categoryId: normalizeCategory(row.category || row.categoryId || 'other'),
+      order: Number.isFinite(row.sort_order) ? row.sort_order : -(Date.parse(createdAt) || Date.now()),
       createdAt,
       updatedAt: row.updated_at || row.updatedAt || createdAt,
       source: row.source || 'manual'
@@ -180,8 +217,21 @@
       list_id: item.listId || DEFAULT_LIST_ID,
       created_at: item.createdAt || timestamp,
       updated_at: item.updatedAt || timestamp,
-      source: item.source || 'manual'
+      source: item.source || 'manual',
+      category: item.categoryId || 'other',
+      sort_order: item.order
     })));
+
+    if (isColumnError(result.error)) {
+      result = await supabaseClient.from(SHOPPING_TABLE).insert(items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        status: item.status,
+        family_code: familyCode,
+        category: item.categoryId || 'other',
+        sort_order: item.order
+      })));
+    }
 
     if (isColumnError(result.error)) {
       result = await supabaseClient.from(SHOPPING_TABLE).insert(items.map((item) => ({
@@ -227,6 +277,51 @@
     if (result.error) {
       reportRemoteError(result.error, 'изменение статуса');
       return false;
+    }
+    return true;
+  }
+
+  async function remoteSetCategory(id, categoryId) {
+    if (!isRemoteMode()) return true;
+
+    let result = await supabaseClient
+      .from(SHOPPING_TABLE)
+      .update({ category: categoryId, updated_at: nowIso() })
+      .eq('id', id)
+      .eq('family_code', familyCode);
+
+    if (isColumnError(result.error)) {
+      result = await supabaseClient
+        .from(SHOPPING_TABLE)
+        .update({ category: categoryId })
+        .eq('id', id)
+        .eq('family_code', familyCode);
+    }
+
+    // Если колонка category ещё не добавлена в таблицу — работаем без неё.
+    if (isColumnError(result.error)) return true;
+    if (result.error) {
+      reportRemoteError(result.error, 'изменение категории');
+      return false;
+    }
+    return true;
+  }
+
+  async function remoteUpdateOrder(items) {
+    if (!isRemoteMode() || !items.length) return true;
+
+    for (const item of items) {
+      const result = await supabaseClient
+        .from(SHOPPING_TABLE)
+        .update({ sort_order: item.order })
+        .eq('id', item.id)
+        .eq('family_code', familyCode);
+      // Если колонка sort_order ещё не добавлена в таблицу — порядок остаётся локальным.
+      if (isColumnError(result.error)) return true;
+      if (result.error) {
+        reportRemoteError(result.error, 'сортировка');
+        return false;
+      }
     }
     return true;
   }
@@ -298,6 +393,8 @@
   const localState = loadState();
   let remoteItems = [];
   let state = localState;
+  let activeCategory = 'all';
+  let sortMode = loadSortMode();
 
   // ---------------------------
   // DOM
@@ -332,6 +429,9 @@
   const pillInCart = document.getElementById('pillInCart');
   const pillDone = document.getElementById('pillDone');
   const itemsCount = document.getElementById('itemsCount');
+
+  const categoryTabs = document.getElementById('categoryTabs');
+  const sortToggle = document.getElementById('sortToggle');
 
   // ---------------------------
   // Helpers
@@ -480,6 +580,149 @@
   }
 
   // ---------------------------
+  // Categories & sorting
+  // ---------------------------
+  function renderCategoryTabs() {
+    if (!categoryTabs) return;
+    categoryTabs.innerHTML = '';
+    const tabs = [{ id: 'all', name: 'Все' }].concat(CATEGORIES);
+    for (const tab of tabs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'category-tab' + (tab.id === activeCategory ? ' active' : '');
+      btn.dataset.category = tab.id;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', tab.id === activeCategory ? 'true' : 'false');
+      btn.textContent = tab.name;
+      categoryTabs.appendChild(btn);
+    }
+  }
+
+  function setActiveCategory(id) {
+    if (id !== 'all' && !CATEGORIES.some((c) => c.id === id)) return;
+    activeCategory = id;
+    renderCategoryTabs();
+    render();
+  }
+
+  function updateSortUI() {
+    if (!sortToggle) return;
+    const buttons = sortToggle.querySelectorAll('button[data-sort]');
+    for (const btn of buttons) {
+      const active = btn.dataset.sort === sortMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function setSortMode(mode) {
+    sortMode = mode === 'alpha' ? 'alpha' : 'manual';
+    saveSortMode();
+    updateSortUI();
+    render();
+  }
+
+  function compareManual(a, b) {
+    const ao = Number.isFinite(a.order) ? a.order : 0;
+    const bo = Number.isFinite(b.order) ? b.order : 0;
+    if (ao !== bo) return ao - bo;
+    return new Date(a.createdAt) - new Date(b.createdAt);
+  }
+
+  function compareAlpha(a, b) {
+    const byName = a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' });
+    return byName !== 0 ? byName : compareManual(a, b);
+  }
+
+  function sortForDisplay(items) {
+    const copy = items.slice();
+    copy.sort(sortMode === 'alpha' ? compareAlpha : compareManual);
+    return copy;
+  }
+
+  function getStatusItems(status) {
+    const filtered = state.items.filter((item) =>
+      item.status === status && (activeCategory === 'all' || item.categoryId === activeCategory)
+    );
+    return sortForDisplay(filtered);
+  }
+
+  function nextOrderValue() {
+    let min = 0;
+    for (const item of state.items) {
+      if (Number.isFinite(item.order) && item.order < min) min = item.order;
+    }
+    return min - 1;
+  }
+
+  function newItemCategory() {
+    return activeCategory === 'all' ? 'other' : activeCategory;
+  }
+
+  async function reorderVisible(status, orderedIds) {
+    if (sortMode !== 'manual') return;
+    const current = getStatusItems(status);
+    const oldOrders = current.map((item) => item.order).sort((a, b) => a - b);
+    const byId = new Map(current.map((item) => [item.id, item]));
+    const changed = [];
+    orderedIds.forEach((id, index) => {
+      const item = byId.get(id);
+      if (!item || !Number.isFinite(oldOrders[index])) return;
+      const nextOrder = oldOrders[index];
+      if (item.order !== nextOrder) {
+        item.order = nextOrder;
+        item.updatedAt = nowIso();
+        changed.push(item);
+      }
+    });
+    if (!changed.length) {
+      render();
+      return;
+    }
+    render();
+    if (isRemoteMode()) {
+      const ok = await remoteUpdateOrder(changed);
+      if (!ok) await loadRemoteItems();
+    } else {
+      saveState();
+    }
+  }
+
+  function moveVisibleItem(id, delta) {
+    if (sortMode !== 'manual') return;
+    const item = state.items.find((i) => i.id === id);
+    if (!item) return;
+    const visible = getStatusItems(item.status);
+    const index = visible.findIndex((i) => i.id === id);
+    const targetIndex = index + delta;
+    if (index < 0 || targetIndex < 0 || targetIndex >= visible.length) return;
+    const ids = visible.map((i) => i.id);
+    const tmp = ids[index];
+    ids[index] = ids[targetIndex];
+    ids[targetIndex] = tmp;
+    reorderVisible(item.status, ids);
+  }
+
+  async function changeCategory(id, categoryId) {
+    const item = state.items.find((i) => i.id === id);
+    if (!item || !CATEGORIES.some((c) => c.id === categoryId) || item.categoryId === categoryId) return;
+    const previous = item.categoryId;
+    item.categoryId = categoryId;
+    item.updatedAt = nowIso();
+    if (isRemoteMode()) {
+      render();
+      const ok = await remoteSetCategory(id, categoryId);
+      if (!ok) {
+        item.categoryId = previous;
+        render();
+      }
+    } else {
+      saveState();
+      render();
+    }
+  }
+
+  // ---------------------------
   // Actions
   // ---------------------------
   async function addItemsFromText(text, source) {
@@ -494,6 +737,8 @@
 
     const timestamp = nowIso();
     const created = [];
+    let orderCursor = nextOrderValue();
+    const categoryId = newItemCategory();
 
     for (const name of names) {
       const key = name.toLocaleLowerCase('ru');
@@ -503,10 +748,13 @@
         name,
         status: 'to_buy',
         listId: DEFAULT_LIST_ID,
+        categoryId,
+        order: orderCursor,
         createdAt: timestamp,
         updatedAt: timestamp,
         source: source || 'manual'
       };
+      orderCursor -= 1;
       if (isRemoteMode()) remoteItems.unshift(item);
       else state.items.unshift(item);
       existing.add(key);
@@ -638,6 +886,28 @@
     li.className = 'item ' + (item.status === 'in_cart' ? 'in-cart' : item.status === 'done' ? 'done' : '');
     li.dataset.id = item.id;
 
+    const body = document.createElement('div');
+    body.className = 'item-body';
+
+    if (sortMode === 'manual') {
+      const handle = document.createElement('button');
+      handle.type = 'button';
+      handle.className = 'drag-handle';
+      handle.setAttribute('aria-label', 'Переместить товар: ' + item.name);
+      handle.title = 'Перетащите или ↑/↓';
+      handle.textContent = '⋮⋮';
+      handle.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveVisibleItem(item.id, -1);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveVisibleItem(item.id, 1);
+        }
+      });
+      body.appendChild(handle);
+    }
+
     const main = document.createElement('div');
     main.className = 'item-main';
 
@@ -645,14 +915,34 @@
     name.className = 'item-name';
     name.textContent = item.name;
 
+    const metaRow = document.createElement('div');
+    metaRow.className = 'item-meta-row';
+
     const meta = document.createElement('span');
     meta.className = 'item-meta';
     const statusLabel = item.status === 'to_buy' ? 'Нужно купить' : item.status === 'in_cart' ? 'В корзине' : 'Куплено';
     const time = formatTime(item.updatedAt || item.createdAt);
     meta.textContent = time ? statusLabel + ' • ' + time : statusLabel;
 
+    const categorySelect = document.createElement('select');
+    categorySelect.className = 'cat-select';
+    categorySelect.dataset.id = item.id;
+    categorySelect.setAttribute('aria-label', 'Категория: ' + item.name);
+    for (const category of CATEGORIES) {
+      const option = document.createElement('option');
+      option.value = category.id;
+      option.textContent = category.name;
+      option.selected = category.id === item.categoryId;
+      categorySelect.appendChild(option);
+    }
+
+    metaRow.appendChild(meta);
+    metaRow.appendChild(categorySelect);
+
     main.appendChild(name);
-    main.appendChild(meta);
+    main.appendChild(metaRow);
+
+    body.appendChild(main);
 
     const actions = document.createElement('div');
     actions.className = 'item-actions';
@@ -688,36 +978,47 @@
     deleteBtn.setAttribute('aria-label', 'Удалить: ' + item.name);
     actions.appendChild(deleteBtn);
 
-    li.appendChild(main);
+    li.appendChild(body);
     li.appendChild(actions);
     return li;
   }
 
-  function renderList(container, emptyEl, items) {
+  function renderList(container, emptyEl, items, emptyText) {
     container.innerHTML = '';
     for (const item of items) {
       container.appendChild(createItemElement(item));
     }
+    if (emptyText) emptyEl.textContent = emptyText;
     emptyEl.classList.toggle('show', items.length === 0);
   }
 
+  function emptyTextFor(key) {
+    const filtered = activeCategory !== 'all';
+    if (key === 'to_buy') return filtered ? 'В этой категории пока нечего покупать.' : 'Список пуст. Добавьте товары вручную или голосом.';
+    if (key === 'in_cart') return filtered ? 'В этой категории в корзине пусто.' : 'Пока ничего не положено в корзину.';
+    return filtered ? 'В этой категории купленных товаров нет.' : 'Купленных товаров пока нет.';
+  }
+
   function render() {
-    const toBuy = state.items.filter((i) => i.status === 'to_buy');
-    const inCart = state.items.filter((i) => i.status === 'in_cart');
-    const done = state.items.filter((i) => i.status === 'done');
+    const allToBuy = state.items.filter((i) => i.status === 'to_buy');
+    const allInCart = state.items.filter((i) => i.status === 'in_cart');
+    const allDone = state.items.filter((i) => i.status === 'done');
+    const toBuy = getStatusItems('to_buy');
+    const inCart = getStatusItems('in_cart');
+    const done = getStatusItems('done');
 
-    renderList(toBuyList, emptyToBuy, toBuy);
-    renderList(inCartList, emptyInCart, inCart);
-    renderList(doneList, emptyDone, done);
+    renderList(toBuyList, emptyToBuy, toBuy, emptyTextFor('to_buy'));
+    renderList(inCartList, emptyInCart, inCart, emptyTextFor('in_cart'));
+    renderList(doneList, emptyDone, done, emptyTextFor('done'));
 
-    statToBuy.textContent = String(toBuy.length);
-    statInCart.textContent = String(inCart.length);
-    statDone.textContent = String(done.length);
+    statToBuy.textContent = String(allToBuy.length);
+    statInCart.textContent = String(allInCart.length);
+    statDone.textContent = String(allDone.length);
     pillToBuy.textContent = String(toBuy.length);
     pillInCart.textContent = String(inCart.length);
     pillDone.textContent = String(done.length);
 
-    const activeCount = toBuy.length + inCart.length;
+    const activeCount = allToBuy.length + allInCart.length;
     itemsCount.textContent = pluralizeItems(activeCount);
   }
 
@@ -779,6 +1080,111 @@
   }
   if (familyCopyBtn) familyCopyBtn.addEventListener('click', copyFamilyLink);
   if (familyExitBtn) familyExitBtn.addEventListener('click', () => switchToLocal());
+
+  // ---------------------------
+  // Categories, sort & drag listeners
+  // ---------------------------
+  if (categoryTabs) {
+    categoryTabs.addEventListener('click', (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const tab = target.closest('button[data-category]');
+      if (!(tab instanceof HTMLElement) || !tab.dataset.category) return;
+      setActiveCategory(tab.dataset.category);
+    });
+  }
+
+  if (sortToggle) {
+    sortToggle.addEventListener('click', (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const btn = target.closest('button[data-sort]');
+      if (!(btn instanceof HTMLElement) || !btn.dataset.sort) return;
+      setSortMode(btn.dataset.sort);
+    });
+  }
+
+  document.addEventListener('change', (e) => {
+    const target = e.target;
+    if (!(target instanceof HTMLSelectElement) || !target.classList.contains('cat-select')) return;
+    if (target.dataset.id) changeCategory(target.dataset.id, target.value);
+  });
+
+  let dragState = null;
+
+  function onDragMove(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    e.preventDefault();
+    const { li, list } = dragState;
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const target = under && under.closest ? under.closest('li.item') : null;
+    if (!target || target === li || target.parentElement !== list) return;
+    const rect = target.getBoundingClientRect();
+    const insertBefore = e.clientY < rect.top + rect.height / 2;
+    if (insertBefore) {
+      if (li.nextElementSibling === target) return;
+      list.insertBefore(li, target);
+    } else {
+      if (target.nextElementSibling === li) return;
+      list.insertBefore(li, target.nextElementSibling);
+    }
+    dragState.moved = true;
+  }
+
+  function finishDrag(e) {
+    if (!dragState) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== dragState.pointerId) return;
+    const { li, list, handle, status, moved, pointerId } = dragState;
+    document.removeEventListener('pointermove', onDragMove);
+    document.removeEventListener('pointerup', finishDrag);
+    document.removeEventListener('pointercancel', finishDrag);
+    try {
+      if (handle.hasPointerCapture && handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+    } catch { /* ignore */ }
+    li.classList.remove('dragging');
+    document.body.classList.remove('item-drag-active');
+    dragState = null;
+    if (!moved) {
+      render();
+      return;
+    }
+    const ids = Array.from(list.querySelectorAll('li.item'))
+      .map((el) => el.dataset.id)
+      .filter(Boolean);
+    reorderVisible(status, ids);
+  }
+
+  function startDrag(e, handle) {
+    if (sortMode !== 'manual') return;
+    if (typeof e.button === 'number' && e.button !== 0) return;
+    const li = handle.closest('li.item');
+    if (!li) return;
+    const list = li.parentElement;
+    if (!list || !list.dataset.status) return;
+    e.preventDefault();
+    dragState = {
+      pointerId: e.pointerId,
+      li,
+      list,
+      handle,
+      status: list.dataset.status,
+      moved: false
+    };
+    li.classList.add('dragging');
+    document.body.classList.add('item-drag-active');
+    try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    document.addEventListener('pointermove', onDragMove);
+    document.addEventListener('pointerup', finishDrag);
+    document.addEventListener('pointercancel', finishDrag);
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    const handle = target.closest('.drag-handle');
+    if (!handle) return;
+    startDrag(e, handle);
+  });
 
   // ---------------------------
   // Voice input
@@ -886,6 +1292,8 @@
   // ---------------------------
   function init() {
     if (appVersion) appVersion.textContent = APP_VERSION;
+    renderCategoryTabs();
+    updateSortUI();
     initVoice();
 
     const codeFromUrl = readFamilyCodeFromUrl();

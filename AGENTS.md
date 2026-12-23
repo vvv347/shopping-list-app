@@ -32,19 +32,22 @@ python3 -m http.server 8000
 - `DEFAULT_LIST_ID = 'default'`.
 - `SUPABASE_URL` и `SUPABASE_KEY` — publishable-ключ, захардкожены константами.
 - `SHOPPING_TABLE = 'shopping_items'`.
-- `APP_VERSION = '12'` — выводится в футере.
+- `SORT_MODE_KEY = 'shopping-list-app.sortMode'` — режим сортировки `manual` / `alpha`.
+- `APP_VERSION = '13'` — выводится в футере.
 - Статус товара: `'to_buy' | 'in_cart' | 'done'` (typedef `ItemStatus`).
-- Товар: `{id, name, status, listId, createdAt, updatedAt, source}`.
+- Категории: `CATEGORIES` (`dairy`, `produce`, `meat`, `grocery`, `drinks`, `household`, `other`); вкладка `all` — виртуальная.
+- Товар: `{id, name, status, listId, categoryId, order, createdAt, updatedAt, source}`.
 - Ограничения: имя товара ≤ 120 символов; семейный код `^[A-Za-z0-9_-]{1,64}$`.
 
 ## Архитектура / состояние
 - Локальный режим: `state` = `localState` из `localStorage`, сохраняется через `saveState()`.
 - Семейный режим: `familyCode` активирует `supabaseClient`; `state.items` = `remoteItems`. Включён при `familyCode && supabaseClient` (`isRemoteMode()`).
-- Рендер через `render()`: разбивает `state.items` на три списка (`toBuy`, `inCart`, `done`) и заполняет DOM. События кнопок — делегирование по `button[data-action]`.
+- Рендер через `render()`: фильтрует `state.items` по `activeCategory`, сортирует через `sortForDisplay()` (`manual` по `order`, `alpha` по `localeCompare(..., 'ru')`), разбивает на три списка (`toBuy`, `inCart`, `done`). Статистика в шапке — по всем товарам, пилюли секций — по отфильтрованным. События кнопок — делегирование по `button[data-action]`.
+- Сортировка: ручная — drag-and-drop за `.drag-handle` (Pointer Events) + `ArrowUp`/`ArrowDown` на ручке, `reorderVisible()`; в режиме `alpha` ручка скрыта. Смена категории — `<select class="cat-select">`.
 - Realtime: `subscribeRealtime()` подписывается на `postgres_changes` таблицы `shopping_items` с фильтром `family_code=eq.<код>`.
 
 ## Supabase / семейный режим
-- Таблица `shopping_items`. Ожидаемые колонки: `id, name, status, family_code, created_at, updated_at`; опциональные: `list_id, source`.
+- Таблица `shopping_items`. Ожидаемые колонки: `id, name, status, family_code, created_at, updated_at`; опциональные: `list_id, source, category, sort_order`.
 - При ошибке схемы (`PGRST204` или `column`/`schema cache` в message) операции откатываются к минимальному набору колонок (`isColumnError`).
 - RLS/публикация настраиваются на стороне Supabase (см. SQL в `README.md`). Фильтрация по `family_code` — на клиенте.
 - Ссылка `?family=КОД` подхватывает код из URL, сохраняет в `localStorage` и чистит параметр через `history.replaceState`.
